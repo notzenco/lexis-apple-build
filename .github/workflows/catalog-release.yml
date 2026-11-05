@@ -32,7 +32,7 @@ jobs:
       - name: Check out private source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: notzenco/lexis-apple
+          repository: umbra-me/lexis-apple
           ref: ${{ inputs.source_sha }}
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           persist-credentials: false

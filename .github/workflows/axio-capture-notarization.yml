@@ -1,6 +1,6 @@
 # Prepared for one-off use; dispatch only after release coordinator review.
 # Intended repository: notzenco/lexis-apple-build (existing release secrets).
-# Private input: exact commit in notzenco/lexis-apple containing only the reviewed
+# Private input: exact commit in umbra-me/lexis-apple containing only the reviewed
 # transfer file at audit-transfer/Axio-Capture.app.tar.gz. A temporary transfer
 # branch/commit must be prepared and approved separately; no public release needed.
 name: One-off Capture notarization
@@ -35,7 +35,7 @@ jobs:
       - name: Retrieve private signed artifact
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: notzenco/lexis-apple
+          repository: umbra-me/lexis-apple
           ref: ${{ inputs.transfer_sha }}
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           persist-credentials: false

@@ -1,7 +1,11 @@
 # Lexis build orchestration
 
 This public repository contains build and release orchestration only. The
-application source remains private in `notzenco/lexis-apple`.
+application source remains private in `umbra-me/lexis-apple`.
+
+Builds and shared tests normally run locally on macOS in the private source
+repository. Public CI is optional. This repository stays in place for catalog
+URLs used by existing installations and optional release workflows.
 
 Every workflow is manual. Source-consuming Lexis workflows accept an exact,
 lowercase, 40-character source commit; a repository-specific read-only deploy
