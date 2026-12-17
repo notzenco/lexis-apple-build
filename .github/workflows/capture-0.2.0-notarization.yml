@@ -1,0 +1,212 @@
+# One-off use for Capture 0.2.0; dispatch only after owner approval.
+# Private input: an exact commit in umbral-au/lexis-apple whose audit-transfer
+# folder holds only Developer ID signed Capture 0.2.0 apps or disk images.
+# The commit pins every byte. Results return encrypted to a one-off key.
+name: Capture 0.2.0 notarization
+on:
+  workflow_dispatch:
+    inputs:
+      transfer_sha:
+        description: Exact private transfer commit (40 lowercase hex characters)
+        required: true
+        type: string
+      result_public_key:
+        description: One-off RSA public PEM for encrypted result return (never a private key)
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: capture-0-2-0-notarization
+  cancel-in-progress: false
+jobs:
+  notarize:
+    runs-on: macos-26
+    timeout-minutes: 55
+    steps:
+      - name: Validate exact transfer reference
+        shell: bash
+        env:
+          TRANSFER_SHA: ${{ inputs.transfer_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$TRANSFER_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - name: Retrieve private signed artifacts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: umbral-au/lexis-apple
+          ref: ${{ inputs.transfer_sha }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          show-progress: false
+          sparse-checkout: audit-transfer
+          path: transfer
+      - name: Validate result encryption recipient before Apple submission
+        shell: bash
+        env:
+          RESULT_PUBLIC_KEY: ${{ inputs.result_public_key }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$RESULT_PUBLIC_KEY" > "$RUNNER_TEMP/capture-public.pem"
+          openssl pkey -pubin -in "$RUNNER_TEMP/capture-public.pem" -pubcheck -noout
+          openssl rsa -pubin -in "$RUNNER_TEMP/capture-public.pem" -noout
+          openssl rand 64 > "$RUNNER_TEMP/capture-probe.bin"
+          openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/capture-public.pem" \
+            -in "$RUNNER_TEMP/capture-probe.bin" -out "$RUNNER_TEMP/capture-probe.enc" \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256
+          rm -f "$RUNNER_TEMP/capture-probe.bin" "$RUNNER_TEMP/capture-probe.enc"
+      - name: Verify signed inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/capture-results" "$RUNNER_TEMP/capture-app" "$RUNNER_TEMP/capture-submit"
+          exec >"$RUNNER_TEMP/capture-results/preflight.log" 2>&1
+          input="$GITHUB_WORKSPACE/transfer/audit-transfer"
+          shasum -a 256 "$input"/* | tee "$RUNNER_TEMP/capture-results/input-SHA256SUMS"
+          developer_id() {
+            codesign -dvv "$1" 2> "$RUNNER_TEMP/signature.txt"
+            grep -qx 'TeamIdentifier=N7447R8KW2' "$RUNNER_TEMP/signature.txt"
+            grep -q '^Authority=Developer ID Application:' "$RUNNER_TEMP/signature.txt"
+            grep -q '^Timestamp=' "$RUNNER_TEMP/signature.txt"
+          }
+          count=0
+          for file in "$input"/*; do
+            name=$(basename "$file")
+            case "$name" in
+              Axio-Capture-0.2.0-aarch64.app.tar.gz) arch=arm64 ;;
+              Axio-Capture-0.2.0-x86_64.app.tar.gz) arch=x86_64 ;;
+              Axio.Capture_0.2.0_aarch64.dmg|Axio.Capture_0.2.0_x64.dmg) arch= ;;
+              *) echo "Unexpected input: $name"; exit 1 ;;
+            esac
+            count=$((count + 1))
+            if [[ -n "$arch" ]]; then
+              mkdir "$RUNNER_TEMP/capture-app/$arch"
+              tar -xzf "$file" -C "$RUNNER_TEMP/capture-app/$arch"
+              app="$RUNNER_TEMP/capture-app/$arch/Axio Capture.app"
+              [[ "$(lipo -archs "$app/Contents/MacOS/axio-capture")" == "$arch" ]]
+              [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist")" == me.umbra.axio-capture ]]
+              [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" == 0.2.0 ]]
+              codesign --verify --deep --strict --verbose=2 "$app"
+              developer_id "$app"
+              grep -q 'flags=.*runtime' "$RUNNER_TEMP/signature.txt"
+              cp "$RUNNER_TEMP/signature.txt" "$RUNNER_TEMP/capture-results/$arch-app-signature.txt"
+              ditto -c -k --keepParent "$app" "$RUNNER_TEMP/capture-submit/$arch-app.zip"
+            else
+              codesign --verify --strict --verbose=2 "$file"
+              developer_id "$file"
+              cp "$file" "$RUNNER_TEMP/capture-submit/$name"
+            fi
+          done
+          [[ "$count" -ge 1 && "$count" -le 4 ]]
+      - name: Submit artifacts and preserve decisions
+        shell: bash
+        env:
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$APP_STORE_CONNECT_API_KEY"
+          test -n "$APP_STORE_CONNECT_API_KEY_ID"
+          test -n "$APP_STORE_CONNECT_ISSUER_ID"
+          auth_key="$RUNNER_TEMP/capture-auth.p8"
+          trap 'rm -f "$auth_key"' EXIT
+          printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$auth_key"
+          auth=(--key "$auth_key" --key-id "$APP_STORE_CONNECT_API_KEY_ID" --issuer "$APP_STORE_CONNECT_ISSUER_ID")
+          submit() {
+            label="$1"; artifact="$2"
+            set +e
+            xcrun notarytool submit "$artifact" "${auth[@]}" --wait --timeout 15m --output-format json \
+              > "$RUNNER_TEMP/capture-results/$label-submit.json" 2> "$RUNNER_TEMP/capture-results/$label-stderr.log"
+            status=$?
+            set -e
+            printf '%s\n' "$status" > "$RUNNER_TEMP/capture-results/$label-exit.txt"
+            submission_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id", ""))' "$RUNNER_TEMP/capture-results/$label-submit.json" 2>/dev/null || true)
+            if [[ -n "$submission_id" ]]; then
+              xcrun notarytool log "$submission_id" "${auth[@]}" "$RUNNER_TEMP/capture-results/$label-log.json" \
+                > "$RUNNER_TEMP/capture-results/$label-log-request.log" 2>&1 || true
+            fi
+            # Stop on uncertainty; Apple may still process it. Never automatically resubmit.
+            [[ "$status" == 0 ]]
+            python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["status"] == "Accepted"' "$RUNNER_TEMP/capture-results/$label-submit.json"
+          }
+          for artifact in "$RUNNER_TEMP/capture-submit"/*; do
+            submit "$(basename "$artifact")" "$artifact"
+          done
+      - name: Staple and assess accepted artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec >"$RUNNER_TEMP/capture-results/acceptance.log" 2>&1
+          for app in "$RUNNER_TEMP/capture-app"/*/"Axio Capture.app"; do
+            [[ -d "$app" ]] || continue
+            xcrun stapler staple "$app"
+            xcrun stapler validate "$app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+            spctl --assess --type execute --verbose=4 "$app"
+          done
+          for dmg in "$RUNNER_TEMP/capture-submit"/*.dmg; do
+            [[ -f "$dmg" ]] || continue
+            xcrun stapler staple "$dmg"
+            xcrun stapler validate "$dmg"
+            codesign --verify --strict --verbose=2 "$dmg"
+            spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
+          done
+      - name: Encrypt result and private diagnostics
+        id: encrypt_result
+        if: always()
+        shell: bash
+        env:
+          DIAGNOSTIC_PUBLIC_KEY: ${{ inputs.result_public_key }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$DIAGNOSTIC_PUBLIC_KEY"
+          mkdir -p "$RUNNER_TEMP/capture-results" "$RUNNER_TEMP/capture-encrypted"
+          tar -czf "$RUNNER_TEMP/capture-results.tar.gz" -C "$RUNNER_TEMP" capture-results
+          printf '%s' "$DIAGNOSTIC_PUBLIC_KEY" > "$RUNNER_TEMP/capture-public.pem"
+          python3 - <<'PYKEY'
+          import json, os, secrets
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          keys = {'encryption': secrets.token_hex(32), 'authentication': secrets.token_hex(32)}
+          (root / 'capture-keys.json').write_text(json.dumps(keys))
+          (root / 'capture-key.hex').write_text(keys['encryption'])
+          PYKEY
+          openssl enc -aes-256-cbc -salt -pbkdf2 \
+            -in "$RUNNER_TEMP/capture-results.tar.gz" \
+            -out "$RUNNER_TEMP/capture-encrypted/results.tar.gz.enc" \
+            -pass file:"$RUNNER_TEMP/capture-key.hex"
+          openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/capture-public.pem" \
+            -in "$RUNNER_TEMP/capture-keys.json" \
+            -out "$RUNNER_TEMP/capture-encrypted/key.enc" \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256
+          python3 - <<'PYMAC'
+          import hashlib, hmac, json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          keys = json.loads((root / 'capture-keys.json').read_text())
+          data = (root / 'capture-encrypted/results.tar.gz.enc').read_bytes()
+          tag = hmac.new(bytes.fromhex(keys['authentication']), data, hashlib.sha256).hexdigest()
+          (root / 'capture-encrypted/results.hmac-sha256').write_text(tag + '\n')
+          PYMAC
+      - name: Preserve encrypted result for owner retrieval
+        id: encrypted_result
+        if: always() && steps.encrypt_result.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: capture-notarization-encrypted-result
+          path: ${{ runner.temp }}/capture-encrypted/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Remove plaintext only after encrypted artifact upload succeeds
+        if: always() && steps.encrypted_result.outcome == 'success'
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/capture-auth.p8" "$RUNNER_TEMP/capture-public.pem" \
+            "$RUNNER_TEMP/capture-key.hex" "$RUNNER_TEMP/capture-keys.json" \
+            "$RUNNER_TEMP/capture-results.tar.gz"
+          rm -rf "$RUNNER_TEMP/capture-results" "$RUNNER_TEMP/capture-app" "$RUNNER_TEMP/capture-submit" "$GITHUB_WORKSPACE/transfer"
